@@ -35,7 +35,8 @@ class RetryEvidenceTests(unittest.TestCase):
         recorded = next(s for s in steps if s["id"] == decision)
         self.assertEqual(recorded["input"]["precedingWriteStepId"], first["id"])
         self.assertEqual(recorded["output"]["comparisons"],
-            {"count": "changed", "status": "changed", "api_key": "unknown", "missing": "unknown"})
+            {"count": "changed", "status": "changed", "api_key": "[REDACTED]", "missing": "unknown"})
+        self.assertNotIn("secret", str(request))
         self.assertEqual(recorded["output"]["decision"], "hold")
         self.assertEqual(state["count"], 2)
         self.assertEqual(len(request["evidence"]["observations"]), 2)
