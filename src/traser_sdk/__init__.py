@@ -5,4 +5,4 @@ from .recorder import Operation, RunSession, Traser
 from .polling import PollResult
 
 __all__ = ["Traser", "RunSession", "Operation", "PollResult"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"
