@@ -1,8 +1,47 @@
-# Traser Python SDK v0.2.0 (development)
+# Traser Python SDK v0.2.0 (alpha)
 
 An explicit, local-first Python recorder for **actual** agent/tool execution evidence. It records tool boundaries and retry identity; developers can attach external observations and postcondition requirements. It exports the canonical Traser `AgentRun` v0.1 and a separate MCP 0.3-compatible request. The separate TypeScript engine performs investigations. This package never asserts root cause or independently authenticates external state. Developers may opt into their own authorized API/database read callbacks through the new verification helpers; there is no SDK-managed network client, background polling or cloud dependency.
 
-**Status:** v0.1.0 is published on PyPI; the v0.2.0 verification helpers described here are in development and not yet released. The Python SDK is **Apache-2.0 licensed**; see [LICENSE](LICENSE) and [NOTICE](NOTICE). This repository contains only the Python SDK; the separate Traser analysis engine and npm MCP package are not relicensed.
+**Status:** Alpha. This README describes the v0.2.0 source; check [PyPI](https://pypi.org/project/traser-sdk/) for published versions. Verification, retry evidence and polling helpers are experimental. The Python SDK is **Apache-2.0 licensed**; see [LICENSE](LICENSE) and [NOTICE](NOTICE). This repository contains only the Python SDK; the separate Traser analysis engine and npm MCP package are not relicensed.
+
+
+## Experimental retry decision evidence (development)
+
+Capture an application-owned external read before the first write, then read the
+same source again before deciding what to do after an ambiguous result:
+
+```python
+with Traser().run("refund") as run:
+    with run.operation("refund", operation_id="refund-42") as op:
+        before = op.capture_retry_state(read_state, phase="baseline",
+            source_kind="api", locator="payments/42")
+        op.call(issue_refund, attempt=1)
+        current = op.capture_retry_state(read_state, phase="before_retry",
+            source_kind="api", locator="payments/42")
+        op.record_retry_decision(baseline_id=before, current_id=current,
+            paths=["refund_count", "status"], decision="hold",
+            reason="Outcome uncertain; review before retrying")
+```
+
+The caller supplies authorized, read-only callbacks and serializes reads and
+writes. Use `await op.acapture_retry_state(...)` for async readers. The
+comparison is limited to explicitly selected scalar paths: changed, unchanged,
+or unknown (missing, redacted or non-scalar). An unchanged field does not prove
+a retry is safe. A decision is caller-declared, not an SDK authorization or
+automatic retry. If the caller subsequently executes another write in the
+same operation, the step references the recorded decision, even if it was hold
+or escalate. Use explicit attempt numbers. Do not put secrets in locators or
+decision reasons.
+
+`run.record_step(..., verification_step_id=op.last_step_id)` can link a later
+action to a completed recorded verification check; after polling, use
+`op.last_poll_step_id` to link to the aggregate result instead. This preserves
+the action's own execution status separately from the verification comparison
+or unconfirmed poll status. The links are exported in existing step attributes
+and ordinary evidence/step fields; no MCP engine changes or new top-level
+request schema fields are included. Engine interpretation is not implemented
+or validated by this change. See `examples/refund.py` for both a deliberately
+unsafe synthetic retry and a normal delayed-completion example.
 
 ## Local install and quickstart
 
@@ -99,14 +138,12 @@ must be bounded by the application's own client timeout; the wall-clock
 polling deadline cannot interrupt an in-flight blocking read. Sensitive data
 still requires deliberate minimization and redaction before export.
 
-**Release note:** this code is under development and is **not yet on PyPI**.
-The latest published Python SDK remains v0.1.0 until release checks finish.
-Use an editable checkout of the repository for evaluation.
+**Version note:** these helpers require the v0.2.0 source or corresponding package release. Use an editable checkout for evaluation if the version is not yet available on PyPI.
 
 ## Investigation workflow
 
 - Browser: upload the `export_run()` canonical JSON to [Traser browser investigator](https://traser.dev/investigate).
-- MCP: using the published `@maas-dorian/traser@0.3.1` server, call `traser_investigate` with the JSON object from `export_request()`, including `execution`, `evidence`, and optional `context`. The file is an MCP **argument object**, not a complete browser trace; `tracePath` expects `export_run()` instead. The SDK does not call MCP on your behalf.
+- MCP: call `traser_investigate` with the JSON object from `export_request()`, including `execution`, `evidence`, and optional `context`, only with a server version that supports its evidence fields. The published `@maas-dorian/traser@0.3.1` does not accept `verificationChecks`; use local SDK exports for the new examples until a compatible engine is available. The file is an MCP **argument object**, not a complete browser trace; `tracePath` expects `export_run()` instead. The SDK does not call MCP on your behalf.
 - No comparison run is required. A reference run can be supplied separately, but is not ground truth.
 
 ## API and guarantees

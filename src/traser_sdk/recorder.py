@@ -162,6 +162,7 @@ class RunSession:
         self._observations: list[dict[str, Any]] = []
         self._requirements: list[dict[str, Any]] = []
         self._verification_checks: list[dict[str, Any]] = []
+        self._poll_summary_ids: set[str] = set()
         self._context: dict[str, str] = {}
         self._final_output: Any = _MISSING
         self._warnings: list[str] = []
@@ -269,10 +270,34 @@ class RunSession:
                 step["error"] = {"type": type(error).__name__}
 
     def record_step(self, name: str, *, kind: str = "agent", status: str = "unknown",
-                    input_value: Any = _MISSING, output: Any = _MISSING) -> str:
+                    input_value: Any = _MISSING, output: Any = _MISSING,
+                    verification_step_id: str | None = None) -> str:
+        """Record execution and optionally declare a dependency on a prior check."""
         if status not in _STATUSES:
             raise ValueError("invalid step status")
+        dependency = None
+        if verification_step_id is not None:
+            with self._lock:
+                prior = next((s for s in self._steps
+                              if s["id"] == verification_step_id), None)
+                checks = [c for c in self._verification_checks
+                          if c["claimStepId"] == verification_step_id]
+                if prior is None or "endedAt" not in prior or (
+                        not checks and verification_step_id not in self._poll_summary_ids):
+                    raise ValueError("verification_step_id must reference a completed verification in this run")
+                dependency = {"verificationStepId": verification_step_id,
+                              "verificationCheckIds": [c["id"] for c in checks],
+                              "verificationStatus": prior["status"]}
+                prior_output = prior.get("output")
+                if verification_step_id in self._poll_summary_ids:
+                    dependency["pollStatus"] = prior_output["pollStatus"]
+                elif isinstance(prior_output, dict) and prior_output.get("comparison") in ("matched", "mismatched", "field_missing"):
+                    dependency["comparison"] = prior_output["comparison"]
+                if checks:
+                    dependency["bases"] = [c["basis"] for c in checks]
         step = self._begin_step(name, kind, input_value=input_value)
+        if dependency is not None:
+            step.setdefault("attributes", {})["verificationDependency"] = dependency
         self._end_step(step, status=status, output=output)
         return step["id"]
 
@@ -436,6 +461,9 @@ class Operation:
         self.side_effect_target = side_effect_target
         self.last_step_id: str | None = None
         self.last_write_step_id: str | None = None
+        self.last_poll_step_id: str | None = None
+        self._retry_snapshots: dict[str, dict[str, Any]] = {}
+        self._retry_decision: tuple[str, str] | None = None
 
     def __enter__(self) -> Operation:
         return self
@@ -446,6 +474,11 @@ class Operation:
     def _start(self, args: tuple[Any, ...], kwargs: dict[str, Any], attempt: int) -> dict[str, Any]:
         step = self.run._begin_step(self.name, "tool", operation=self, attempt=attempt,
                                     input_value={"args": list(args), "kwargs": kwargs})
+        if self._retry_decision is not None:
+            previous_write, decision_step = self._retry_decision
+            if previous_write == self.last_write_step_id:
+                step.setdefault("attributes", {})["retryDecisionStepId"] = decision_step
+            self._retry_decision = None
         self.last_step_id = step["id"]
         self.last_write_step_id = step["id"]
         return step
@@ -501,6 +534,128 @@ class Operation:
         """Mark an existing evaluator/agent step as checking only known evidence."""
         return self.run.mark_verification(
             claim_step_id=claim_step_id, operation_step_id=self.last_write_step_id, basis=basis)
+
+    def _begin_retry_read(self, phase: str, source_kind: str, locator: str,
+                          args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+        if phase not in {"baseline", "before_retry"}:
+            raise ValueError("phase must be baseline or before_retry")
+        if (phase == "baseline") != (self.last_write_step_id is None):
+            raise ValueError("baseline must precede the first write; before_retry must follow a write")
+        if source_kind not in {"api", "database"}:
+            raise ValueError("retry state requires an API or database source")
+        if not isinstance(locator, str) or not locator.strip() or len(locator) > 1024:
+            raise ValueError("invalid source locator")
+        step = self.run._begin_step("capture_retry_state:" + self.name, "tool",
+            operation=self, input_value={"phase": phase, "args": list(args),
+                                         "kwargs": kwargs, "locator": locator})
+        self.last_step_id = step["id"]
+        return step
+
+    def _finish_retry_read(self, step: dict[str, Any], state: Any, *,
+                           phase: str, source_kind: str, locator: str,
+                           write_id: str | None) -> str:
+        if write_id != self.last_write_step_id:
+            raise ValueError("write changed during state read; serialize reads and writes")
+        obs_id = self.run._observe(kind="other" if phase == "baseline" else "post_write_state",
+            source_kind=source_kind, locator=locator, value=state,
+            step_id=step["id"], observed_at=None)
+        self._retry_snapshots[obs_id] = {"phase": phase, "source": (source_kind, locator),
+            "stepId": step["id"], "writeId": write_id}
+        self.run._end_step(step, status="success", output={"phase": phase,
+            "observationId": obs_id, "precedingWriteStepId": write_id})
+        return obs_id
+
+    def capture_retry_state(self, reader: Callable[..., Any], *args: Any,
+                            phase: str, source_kind: str, locator: str,
+                            **kwargs: Any) -> str:
+        """Capture an authorized read before the first write or before a retry.
+
+        Returns the observation ID. Caller must serialize operations and reads.
+        No automatic retries or source authentication are performed.
+        """
+        if inspect.iscoroutinefunction(reader):
+            raise TypeError("use acapture_retry_state for async readers")
+        write_id = self.last_write_step_id
+        step = self._begin_retry_read(phase, source_kind, locator, args, kwargs)
+        try:
+            state = reader(*args, **kwargs)
+            if inspect.isawaitable(state):
+                if inspect.iscoroutine(state):
+                    state.close()
+                raise TypeError("use acapture_retry_state for async readers")
+            return self._finish_retry_read(step, state, phase=phase, source_kind=source_kind,
+                                           locator=locator, write_id=write_id)
+        except BaseException as exc:
+            self.run._end_step(step, status="failure", error=exc)
+            raise
+
+    async def acapture_retry_state(self, reader: Callable[..., Any], *args: Any,
+                                   phase: str, source_kind: str, locator: str,
+                                   **kwargs: Any) -> str:
+        write_id = self.last_write_step_id
+        step = self._begin_retry_read(phase, source_kind, locator, args, kwargs)
+        try:
+            state = reader(*args, **kwargs)
+            if not inspect.isawaitable(state):
+                raise TypeError("acapture_retry_state requires an awaitable")
+            return self._finish_retry_read(step, await state, phase=phase,
+                source_kind=source_kind, locator=locator, write_id=write_id)
+        except BaseException as exc:
+            self.run._end_step(step, status="failure", error=exc)
+            raise
+
+    @staticmethod
+    def _retry_field(state: Any, path: str) -> Any:
+        for key in path.split("."):
+            if not isinstance(state, dict) or key not in state:
+                return _MISSING
+            state = state[key]
+        if state == "[REDACTED]" or type(state) not in (str, int, float, bool, type(None)):
+            return _MISSING
+        return state
+
+    def record_retry_decision(self, *, baseline_id: str, current_id: str,
+                              paths: list[str] | tuple[str, ...], decision: str,
+                              reason: str) -> str:
+        """Record caller's decision and selected scalar state comparisons.
+
+        The comparison is evidence, not permission to retry. A later write is
+        linked to this decision even if it contradicts a hold/escalate decision.
+        """
+        if decision not in {"retry", "hold", "escalate"}:
+            raise ValueError("decision must be retry, hold or escalate")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 1024:
+            raise ValueError("reason must be a nonempty string of at most 1024 characters")
+        if not isinstance(paths, (list, tuple)) or not 1 <= len(paths) <= 20:
+            raise ValueError("provide 1 to 20 scalar field paths")
+        for path in paths:
+            if (not isinstance(path, str) or len(path) > 256 or not _STATE_PATH.fullmatch(path)
+                    or any(k in {"__proto__", "constructor", "prototype"} for k in path.split("."))):
+                raise ValueError("invalid comparison field path")
+        baseline = self._retry_snapshots.get(baseline_id)
+        current = self._retry_snapshots.get(current_id)
+        if (baseline is None or current is None or baseline["phase"] != "baseline"
+                or current["phase"] != "before_retry" or baseline["source"] != current["source"]
+                or current["writeId"] != self.last_write_step_id):
+            raise ValueError("snapshots must share a source and operation, with current state after the latest write")
+        with self.run._lock:
+            values = {o["id"]: o["value"] for o in self.run._observations
+                      if o["id"] in (baseline_id, current_id)}
+        comparisons = {}
+        for path in paths:
+            before = self._retry_field(values[baseline_id], path)
+            after = self._retry_field(values[current_id], path)
+            comparisons[path] = ("unknown" if before is _MISSING or after is _MISSING else
+                "unchanged" if type(before) is type(after) and before == after else "changed")
+        step = self.run._begin_step("retry_decision:" + self.name, "validation",
+            operation=self, input_value={"baselineObservationId": baseline_id,
+                "currentObservationId": current_id, "baselineStepId": baseline["stepId"],
+                "currentStepId": current["stepId"], "precedingWriteStepId": current["writeId"]})
+        self.run._end_step(step, status="success", output={"decision": decision,
+            "reason": reason, "comparisons": comparisons, "basis": "caller_decision"})
+        self.last_step_id = step["id"]
+        self._retry_decision = (current["writeId"], step["id"])
+        return step["id"]
 
     def _external_read_step(self, args: tuple[Any, ...], kwargs: dict[str, Any],
                             source_kind: str, locator: str,
@@ -630,10 +785,12 @@ class Operation:
 
     def _record_poll_summary(self, result: PollResult, *, locator: str) -> PollResult:
         """Keep the poll decision in the execution export, not only in Python."""
-        self.run.record_step(
+        self.last_poll_step_id = self.run.record_step(
             "external_poll_summary:" + self.name, kind="validation",
             status="success" if result.matched else "unknown",
             input_value={"operationId": self.operation_id, "locator": locator},
             output={"pollStatus": result.status, "attempts": result.attempts,
                     "elapsedMs": result.elapsed_ms})
+        with self.run._lock:
+            self.run._poll_summary_ids.add(self.last_poll_step_id)
         return result
