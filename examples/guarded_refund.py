@@ -35,6 +35,21 @@ def main():
                 raise AssertionError("duplicate write was not blocked")
             assert state["refund_count"] == 1
             assert not approvals
+            # A caller-declared hold is also enforced, not just recorded.
+            baseline = next(o["id"] for o in run.to_request()["evidence"]["observations"]
+                            if o["kind"] == "other")
+            current = op.capture_retry_state(read_state, phase="before_retry",
+                source_kind="api", locator="mock/payment/42")
+            op.record_retry_decision(baseline_id=baseline, current_id=current,
+                paths=["refund_count", "status"], decision="hold",
+                reason="An existing refund is pending")
+            try:
+                op.call(issue_refund, attempt=2)
+            except RetryBlocked:
+                pass
+            else:
+                raise AssertionError("recorded hold was ignored")
+            assert state["refund_count"] == 1
         run.set_status("partial")
         run.context(expected_outcome="One completed refund",
                     actual_outcome="One pending refund; second write blocked")

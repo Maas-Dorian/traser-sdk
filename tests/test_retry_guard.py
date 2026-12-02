@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import unittest
+from unittest.mock import patch
 from traser_sdk import Traser, RetryPolicy, RetryBlocked
 
 
@@ -133,6 +134,44 @@ class RetryGuardTests(unittest.TestCase):
                 op.call(write)
             self.assertNotIn("do not export this", str(run.to_request()))
             self.assertEqual(writes, [])
+
+    def test_argument_type_change_and_reordered_mapping_blocked(self):
+        state, writes, reviews, write, policy = self.make()
+        with Traser().run("args") as run:
+            op = run.operation("refund", retry_policy=policy)
+            op.call(write, {"items": (1, 2), "currency": "USD"})
+            state.update(count=0, status="failed_no_effect")
+            with self.assertRaises(RetryBlocked):
+                op.call(write, {"items": [1, 2], "currency": "USD"}, attempt=2)
+            with self.assertRaises(RetryBlocked):
+                op.call(write, {"currency": "USD", "items": (1, 2)}, attempt=2)
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(reviews, [])
+
+    def test_stale_read_and_failed_read_after_write(self):
+        state, writes, reviews, write, policy = self.make()
+        original_read = policy.read_state
+        now = [100.0]
+        mode = ["normal"]
+        def read():
+            if mode[0] == "broken":
+                raise RuntimeError("private")
+            if mode[0] == "stale":
+                now[0] += 10
+            return original_read()
+        policy = RetryPolicy(read, policy.approve, "api", "mock/42",
+                             policy.required_state, max_state_age_s=1)
+        with patch("traser_sdk.retry_guard.time.monotonic", side_effect=lambda: now[0]):
+            with Traser().run("freshness") as run:
+                op = run.operation("refund", retry_policy=policy)
+                op.call(write)
+                state.update(count=0, status="failed_no_effect")
+                for invalid in ("broken", "stale"):
+                    mode[0] = invalid
+                    with self.assertRaises(RetryBlocked):
+                        op.call(write, attempt=2)
+                self.assertEqual(writes, [5])
+                self.assertEqual(reviews, [])
 
     def test_async_concurrent_call_denied_and_approval_supported(self):
         async def scenario():

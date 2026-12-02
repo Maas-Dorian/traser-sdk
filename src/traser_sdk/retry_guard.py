@@ -34,28 +34,26 @@ def _same(left: Any, right: Any) -> bool:
     return type(left) is type(right) and left == right
 
 
-def _signature(args: tuple, kwargs: dict) -> str:
-    # Require ordinary JSON arguments, not arbitrary serializers or repr().
-    def validate(value, depth=0):
+def _signature(args: tuple, kwargs: dict, limit: int) -> str:
+    # Preserve tuple/list identity, scalar types and dict iteration order.
+    # Never use custom serializers, repr(), or user-defined equality.
+    def encode(value, depth=0):
         if depth > 30:
             raise ValueError("argument depth limit")
-        if value is None or type(value) in (str, bool, int):
-            return
-        if type(value) is float and math.isfinite(value):
-            return
-        if type(value) in (list, tuple):
-            for item in value:
-                validate(item, depth + 1)
-            return
-        if type(value) is dict and all(type(k) is str for k in value):
-            for item in value.values():
-                validate(item, depth + 1)
-            return
+        kind = type(value)
+        if value is None or kind in (str, bool, int):
+            return [kind.__name__, value]
+        if kind is float and math.isfinite(value):
+            return ["float", value.hex()]
+        if kind in (list, tuple):
+            return [kind.__name__, [encode(item, depth + 1) for item in value]]
+        if kind is dict and all(type(k) is str for k in value):
+            return ["dict", [[key, encode(item, depth + 1)] for key, item in value.items()]]
         raise ValueError("guarded writes require JSON-native arguments")
-    validate(args)
-    validate(kwargs)
-    data = json.dumps([args, kwargs], sort_keys=True, allow_nan=False,
+    data = json.dumps([encode(args), encode(kwargs)], allow_nan=False,
                       separators=(",", ":")).encode()
+    if len(data) > limit:
+        raise ValueError("guarded argument comparison exceeds capture bound")
     # The fingerprint is private in-memory state, never exported.
     return hashlib.sha256(data).hexdigest()
 
@@ -231,7 +229,7 @@ class _RetryGuard:
         if type(attempt) is not int or attempt != self.last_attempt + 1:
             self._block(op, "guarded attempts must be sequential; attempt labels cannot bypass the gate")
         try:
-            signature = _signature(args, kwargs)
+            signature = _signature(args, kwargs, op.run.max_value_bytes)
         except (ValueError, TypeError, OverflowError, RecursionError):
             self._block(op, "guarded write arguments cannot be compared")
         if self.last_attempt == 0:
@@ -244,7 +242,7 @@ class _RetryGuard:
             if any(_field(self._value(op, baseline_id), path) is _UNKNOWN
                    for path, _ in self.policy.required_state):
                 self._block(op, "baseline lacks required evidence")
-            if signature != _signature(args, kwargs):
+            if signature != _signature(args, kwargs, op.run.max_value_bytes):
                 self._block(op, "write arguments changed during baseline read")
             self.baseline_id, self.function, self.signature = baseline_id, function, signature
             self.last_attempt = attempt
@@ -275,7 +273,7 @@ class _RetryGuard:
         if (latest.verdict != "eligible_for_approval" or latest.checks != review.checks
                 or any(not _same(a.current, b.current) for a, b in zip(latest.checks, review.checks))
                 or prior != op.last_write_step_id or self.hold_write == prior
-                or op.run.ended_at is not None or signature != _signature(args, kwargs)
+                or op.run.ended_at is not None or signature != _signature(args, kwargs, op.run.max_value_bytes)
                 or time.monotonic() - started > self.policy.max_state_age_s):
             self._block(op, "state, hold, write identity or freshness changed after approval",
                         review=latest, review_id=review_id)
@@ -311,6 +309,10 @@ class _RetryGuard:
                                 error_type=type(exc).__name__)
         except StopIteration:
             return
+        except RetryBlocked:
+            raise
+        except Exception as exc:
+            self._block(op, "retry gate could not establish authorization", error_type=type(exc).__name__)
         finally:
             plan.close()
 
@@ -337,5 +339,9 @@ class _RetryGuard:
                                 error_type=type(exc).__name__)
         except StopIteration:
             return
+        except RetryBlocked:
+            raise
+        except Exception as exc:
+            self._block(op, "retry gate could not establish authorization", error_type=type(exc).__name__)
         finally:
             plan.close()

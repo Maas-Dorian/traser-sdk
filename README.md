@@ -7,7 +7,7 @@ An explicit, local-first Python recorder for **actual** agent/tool execution evi
 
 ## Experimental enforced retry gate (unreleased development)
 
-David's payment scenario exposed a distinction between recording a hold and
+Payment workflows expose a distinction between recording a hold and
 enforcing one. A trusted application can now opt into a local retry gate:
 
 ```python
@@ -42,7 +42,8 @@ with Traser().run("payment") as run:
 ```
 
 The first guarded call records a baseline. Every subsequent call must use the
-next attempt number, the same callable and matching JSON-native arguments.
+next attempt number, the same callable and matching JSON-native arguments
+(including types and order, within the capture bound).
 The gate reads external state again and checks explicit scalar conditions
 against captured evidence. Missing/redacted evidence is unknown; mismatching
 conditions hold. Matching conditions mean **eligible for approval**, not
