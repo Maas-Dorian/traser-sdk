@@ -5,6 +5,62 @@ An explicit, local-first Python recorder for **actual** agent/tool execution evi
 **Status:** Alpha. This README describes the v0.2.0 source; check [PyPI](https://pypi.org/project/traser-sdk/) for published versions. Verification, retry evidence and polling helpers are experimental. The Python SDK is **Apache-2.0 licensed**; see [LICENSE](LICENSE) and [NOTICE](NOTICE). This repository contains only the Python SDK; the separate Traser analysis engine and npm MCP package are not relicensed.
 
 
+
+## Experimental durable reconciliation (unreleased development)
+
+`OperationLedger` is a read-only reconciliation helper for an existing application.
+Register an intent **before** the application's independently authorized write;
+record the submission response (if available). After a timeout or restart,
+query authoritative provider state using a stable, provider-correlated identity.
+No payment, signing, approval or automatic retry functionality is supplied.
+
+```python
+from traser_sdk import OperationLedger, ReconciliationPolicy
+
+ledger = OperationLedger("operations.sqlite")
+policy = ReconciliationPolicy(
+    source="mock/wallet", status_path="status",
+    status_map=(("settled", "confirmed"), ("pending", "pending")),
+    expected_fields=(("operation_id", "pay-42"), ("amount_minor", 2500)),
+)
+ledger.register("pay-42", intent={"amount_minor": 2500}, policy=policy)
+# Optional: ledger.record_authorization("pay-42", reference="approval-42", outcome="approved")
+# Existing authorized application submission happens outside the ledger.
+# A timeout may be recorded with ledger.record_submission("pay-42", outcome="timeout").
+def read_provider(operation_id):
+    # Synthetic read. Real adapter must return actual correlated provider evidence.
+    return {"operation_id": "pay-42", "amount_minor": 2500, "status": "settled"}
+for operation_id in ledger.due():
+    report = ledger.reconcile(operation_id, read_provider)
+    print(report["status"], report["events"])
+```
+
+Use the same database after a restart. A scheduler you own calls `due()` and
+`reconcile()`; the SDK starts no background jobs. Each read has a bounded
+attempt count, deadline, interval and recoverable lease. The ledger persists
+intent, optional application-reported authorization references, submission reports, read attempts and observed evidence. Concurrent
+claims are serialized; late results from an expired/replaced lease are not
+accepted as confirmation. Terminal observations reflect configured provider
+semantics at the observation time, not guaranteed irreversible settlement.
+An unknown/mismatched identity, unknown status, timeout or unavailable source
+cannot establish confirmation. No outcome authorizes resubmission.
+
+**Pilot scope:** SQLite on one trusted host; use a private directory and protect
+the database and backups. Intent objects and policy paths with recognized secret keys are rejected. Common secret-key fields in observations are redacted, but metadata,
+free text and provider evidence may still contain sensitive data. Do not supply
+secrets or raw wallet credentials. The application controls authorization,
+provider identity correlation (including amount, asset, recipient and network
+where relevant), provider-specific finality and read client timeouts. An absent
+record is not proof that a payment failed. The host must schedule checks and
+choose an authoritative adapter; no wallet provider adapter is bundled. No
+automatic webhook listener, transaction custody, distributed execution, team
+approval UI, or MCP interpretation is included. For reorg-sensitive payments,
+choose confirmation criteria appropriate to the provider; terminal records are
+not automatically rechecked. SQLite is not an immutable compliance audit log.
+
+Run [the synthetic restart example](examples/reconcile_payment.py) locally.
+The published v0.2.0 package does not include this or the development retry gate.
+
 ## Experimental enforced retry gate (unreleased development)
 
 Payment workflows expose a distinction between recording a hold and

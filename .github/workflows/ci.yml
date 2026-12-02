@@ -32,6 +32,7 @@ jobs:
         run: |
           python examples/refund.py
           python examples/guarded_refund.py
+          python examples/reconcile_payment.py
           python - <<'PY'
           import json
           from pathlib import Path
