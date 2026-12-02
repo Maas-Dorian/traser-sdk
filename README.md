@@ -5,6 +5,76 @@ An explicit, local-first Python recorder for **actual** agent/tool execution evi
 **Status:** Alpha. This README describes the v0.2.0 source; check [PyPI](https://pypi.org/project/traser-sdk/) for published versions. Verification, retry evidence and polling helpers are experimental. The Python SDK is **Apache-2.0 licensed**; see [LICENSE](LICENSE) and [NOTICE](NOTICE). This repository contains only the Python SDK; the separate Traser analysis engine and npm MCP package are not relicensed.
 
 
+## Experimental enforced retry gate (unreleased development)
+
+Payment workflows expose a distinction between recording a hold and
+enforcing one. A trusted application can now opt into a local retry gate:
+
+```python
+from traser_sdk import Traser, RetryPolicy, RetryBlocked
+
+state = {"refund_count": 0, "status": "not_started"}
+
+def read_state():
+    return dict(state)  # Replace with an authorized, authoritative provider read.
+
+def issue_refund():
+    state.update(refund_count=1, status="pending")
+    return {"status": "accepted"}
+
+def approve(review):
+    print(review.to_dict())
+    return False  # Synthetic denial; wire to your authenticated approval workflow.
+
+policy = RetryPolicy(
+    read_state=read_state, approve=approve,
+    source_kind="api", locator="mock/refund/42",
+    required_state=(("refund_count", 0), ("status", "failed_no_effect")),
+)
+with Traser().run("payment") as run:
+    with run.operation("refund", operation_id="refund-42", retry_policy=policy) as op:
+        op.call(issue_refund, attempt=1)
+        try:
+            op.call(issue_refund, attempt=2)
+        except RetryBlocked as exc:
+            print(str(exc))
+            assert state["refund_count"] == 1
+```
+
+The first guarded call records a baseline. Every subsequent call must use the
+next attempt number, the same callable and matching JSON-native arguments
+(including types and order, within the capture bound).
+The gate reads external state again and checks explicit scalar conditions
+against captured evidence. Missing/redacted evidence is unknown; mismatching
+conditions hold. Matching conditions mean **eligible for approval**, not
+guaranteed safe. The immutable review contains field comparisons and links to
+the previous write and both observations. The application approval callback
+must return exactly True; after approval the gate re-reads and checks the same
+fields and freshness before invoking the write. A recorded hold/escalation
+cannot be overridden by a later caller-declared retry in that operation.
+Blocked attempts record validation steps without invoking the write. An
+approved write links to its gate decision. Async calls support async callbacks.
+
+Use the same guarded operation for every attempted write and stable callable
+and argument values. Define policy and approval outside agent-controlled code.
+The application must authenticate the approver, choose provider-specific
+conditions and ensure the reader is authoritative, correlated to the exact
+operation and appropriately consistent. The SDK cannot establish those facts
+or prove idempotency. The gate is not a sandbox, distributed lock, persistent
+approval queue, exactly-once system or payment authorization system. It cannot
+prevent writes outside the instrumented operation, across processes or runs,
+or provider state changing between a read and write. Use provider idempotency
+and transactional safeguards where appropriate. Bound callback timeouts in
+the application. Concurrent guarded calls on the same operation are blocked;
+serialize external operations and do not mutate call arguments during a call.
+A hold requires separate application reconciliation; no automatic override is
+provided. Neither the SDK nor the gate automatically executes retries.
+
+This is opt-in and does not change recording-only operations. The gate
+evidence uses existing step fields; no MCP engine interpretation is claimed.
+This feature is development source, not part of published v0.2.0. See
+`examples/guarded_refund.py` for a synthetic protected payment path.
+
 ## Experimental retry decision evidence (development)
 
 Capture an application-owned external read before the first write, then read the
@@ -28,7 +98,7 @@ writes. Use `await op.acapture_retry_state(...)` for async readers. The
 comparison is limited to explicitly selected scalar paths: changed, unchanged,
 or unknown (missing, redacted or non-scalar). An unchanged field does not prove
 a retry is safe. A decision is caller-declared, not an SDK authorization or
-automatic retry. If the caller subsequently executes another write in the
+automatic retry. In the optional development retry gate, a hold or escalation blocks subsequent guarded calls. If the caller subsequently executes another write in the
 same operation, the step references the recorded decision, even if it was hold
 or escalate. Use explicit attempt numbers. Do not put secrets in locators or
 decision reasons.

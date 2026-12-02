@@ -17,6 +17,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from .polling import PollResult, _poll_external, _apoll_external
+from .retry_guard import RetryPolicy, _RetryGuard
 from typing import Any, Callable
 
 _MISSING = object()
@@ -167,6 +168,7 @@ class RunSession:
         self._final_output: Any = _MISSING
         self._warnings: list[str] = []
         self._lock = threading.RLock()
+        self._operation_ids: dict[str, bool] = {}
 
     def __enter__(self) -> RunSession:
         return self
@@ -207,15 +209,22 @@ class RunSession:
 
     def operation(self, name: str, *, operation_id: str | None = None,
                   idempotency_key: str | None = None,
-                  side_effect_target: str | None = None) -> Operation:
+                  side_effect_target: str | None = None,
+                  retry_policy: RetryPolicy | None = None) -> Operation:
         if not isinstance(name, str) or not name.strip():
             raise ValueError("operation name is required")
         for value, label in ((idempotency_key, "idempotency_key"),
                              (side_effect_target, "side_effect_target")):
             if value is not None:
                 _id(value, label)
-        return Operation(self, name, _id(operation_id, "operation_id"),
-                         idempotency_key, side_effect_target)
+        if retry_policy is not None and not isinstance(retry_policy, RetryPolicy):
+            raise TypeError("retry_policy must be a RetryPolicy")
+        op_id = _id(operation_id, "operation_id")
+        with self._lock:
+            if op_id in self._operation_ids and (retry_policy is not None or self._operation_ids[op_id]):
+                raise ValueError("a guarded operation ID cannot be reused in this run")
+            self._operation_ids[op_id] = retry_policy is not None
+        return Operation(self, name, op_id, idempotency_key, side_effect_target, retry_policy)
 
     def _begin_step(self, name: str, kind: str, *, operation: Operation | None = None,
                     attempt: int | None = None, input_value: Any = _MISSING) -> dict[str, Any]:
@@ -453,7 +462,8 @@ class RunSession:
 
 class Operation:
     def __init__(self, run: RunSession, name: str, operation_id: str,
-                 idempotency_key: str | None, side_effect_target: str | None):
+                 idempotency_key: str | None, side_effect_target: str | None,
+                 retry_policy: RetryPolicy | None = None):
         self.run = run
         self.name = name
         self.operation_id = operation_id
@@ -464,6 +474,7 @@ class Operation:
         self.last_poll_step_id: str | None = None
         self._retry_snapshots: dict[str, dict[str, Any]] = {}
         self._retry_decision: tuple[str, str] | None = None
+        self._retry_guard = _RetryGuard(retry_policy) if retry_policy is not None else None
 
     def __enter__(self) -> Operation:
         return self
@@ -479,11 +490,27 @@ class Operation:
             if previous_write == self.last_write_step_id:
                 step.setdefault("attributes", {})["retryDecisionStepId"] = decision_step
             self._retry_decision = None
+        if self._retry_guard is not None and self._retry_guard.gate_step is not None:
+            step.setdefault("attributes", {})["retryGateStepId"] = self._retry_guard.gate_step
+            self._retry_guard.gate_step = None
         self.last_step_id = step["id"]
         self.last_write_step_id = step["id"]
         return step
 
     def call(self, function: Callable[..., Any], *args: Any, attempt: int = 1, **kwargs: Any) -> Any:
+        guard = self._retry_guard
+        if guard is None:
+            return self._call_unchecked(function, *args, attempt=attempt, **kwargs)
+        if inspect.iscoroutinefunction(function):
+            raise TypeError("async functions require await operation.acall(...)")
+        guard.enter(self)
+        try:
+            guard.before(self, function, args, kwargs, attempt)
+            return self._call_unchecked(function, *args, attempt=attempt, **kwargs)
+        finally:
+            guard.leave(self)
+
+    def _call_unchecked(self, function: Callable[..., Any], *args: Any, attempt: int = 1, **kwargs: Any) -> Any:
         if inspect.iscoroutinefunction(function):
             raise TypeError("async functions require await operation.acall(...)")
         step = self._start(args, kwargs, attempt)
@@ -503,6 +530,17 @@ class Operation:
         return result
 
     async def acall(self, function: Callable[..., Any], *args: Any, attempt: int = 1, **kwargs: Any) -> Any:
+        guard = self._retry_guard
+        if guard is None:
+            return await self._acall_unchecked(function, *args, attempt=attempt, **kwargs)
+        guard.enter(self)
+        try:
+            await guard.abefore(self, function, args, kwargs, attempt)
+            return await self._acall_unchecked(function, *args, attempt=attempt, **kwargs)
+        finally:
+            guard.leave(self)
+
+    async def _acall_unchecked(self, function: Callable[..., Any], *args: Any, attempt: int = 1, **kwargs: Any) -> Any:
         step = self._start(args, kwargs, attempt)
         start = time.monotonic()
         try:
@@ -655,6 +693,9 @@ class Operation:
             "reason": reason, "comparisons": comparisons, "basis": "caller_decision"})
         self.last_step_id = step["id"]
         self._retry_decision = (current["writeId"], step["id"])
+        if self._retry_guard is not None and decision in {"hold", "escalate"}:
+            self._retry_guard.hold_write = current["writeId"]
+            self._retry_guard.hold_decision = step["id"]
         return step["id"]
 
     def _external_read_step(self, args: tuple[Any, ...], kwargs: dict[str, Any],

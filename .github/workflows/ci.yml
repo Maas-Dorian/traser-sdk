@@ -31,6 +31,7 @@ jobs:
       - name: Run synthetic example
         run: |
           python examples/refund.py
+          python examples/guarded_refund.py
           python - <<'PY'
           import json
           from pathlib import Path
