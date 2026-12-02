@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +13,8 @@ class LedgerTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "ledger.db"
+        import time
+        self.real_time = time.time
         self.now = 1000.0
         clock = patch("traser_sdk.reconciliation.time.time", side_effect=lambda: self.now)
         clock.start()
@@ -93,13 +97,36 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(result["status"], "confirmed")
         self.assertEqual(len([e for e in result["events"] if e["kind"] == "external_observation"]), 1)
 
-    def test_redacted_evidence_never_confirms(self):
-        policy = ReconciliationPolicy("mock", "status", (("ok", "confirmed"),),
-                                      (("api_key", "secret"),))
-        self.ledger.register("p2", intent={}, policy=policy)
-        result = self.ledger.reconcile("p2", lambda _: {"api_key": "secret", "status": "ok"})
-        self.assertEqual(result["status"], "unresolved")
-        self.assertNotIn("secret", str(result))
+    def test_secret_paths_and_intent_rejected(self):
+        with self.assertRaises(ValueError):
+            ReconciliationPolicy("mock", "status", (("ok", "confirmed"),),
+                                 (("api_key", "secret"),))
+        with self.assertRaises(ValueError):
+            self.ledger.register("p2", intent={"api_key": "secret"}, policy=self.policy)
+
+    def test_authorization_report_is_not_authorization(self):
+        self.ledger.record_authorization("p1", reference="approval-42", outcome="approved")
+        result = self.ledger.report("p1")
+        self.assertFalse(result["writeAuthorized"])
+        self.assertEqual(result["events"][-1]["evidence"]["basis"], "application_reported")
+
+    def test_process_exit_after_intent_commit(self):
+        path = Path(self.temp.name) / "crash.db"
+        code = """
+import os, sys
+from traser_sdk import OperationLedger, ReconciliationPolicy
+ledger = OperationLedger(sys.argv[1])
+policy = ReconciliationPolicy("mock", "status", (("settled", "confirmed"),),
+                             (("id", "p1"),))
+ledger.register("p1", intent={"amount": 25}, policy=policy)
+os._exit(17)
+"""
+        proc = subprocess.run([sys.executable, "-c", code, str(path)], check=False)
+        self.assertEqual(proc.returncode, 17)
+        with patch("traser_sdk.reconciliation.time.time", new=self.real_time):
+            reopened = OperationLedger(path)
+            result = reopened.reconcile("p1", lambda _: {"id": "p1", "status": "settled"})
+            self.assertEqual(result["status"], "confirmed")
 
     def test_terminal_failure_does_not_authorize_write(self):
         result = self.ledger.reconcile("p1", lambda _: self.evidence("failed"))

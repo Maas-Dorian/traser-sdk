@@ -7,6 +7,7 @@ Single-host SQLite pilot; one reconciliation worker per ledger is recommended.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
@@ -19,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .recorder import _capture, _MISSING
+from .recorder import _capture, _MISSING, _secret_key
 
 _PATH = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _STATES = {"confirmed", "pending", "failed", "unresolved"}
@@ -34,7 +35,7 @@ def _label(value, name):
 
 def _path(value):
     if not isinstance(value, str) or len(value) > 256 or not _PATH.fullmatch(value) or any(
-            key in {"__proto__", "prototype", "constructor"} for key in value.split(".")):
+            key in {"__proto__", "prototype", "constructor"} or _secret_key(key) for key in value.split(".")):
         raise ValueError("invalid scalar field path")
     return value
 
@@ -185,7 +186,10 @@ class OperationLedger:
         _label(operation_id, "operation_id")
         if not isinstance(intent, dict) or not isinstance(policy, ReconciliationPolicy):
             raise TypeError("intent dict and ReconciliationPolicy required")
-        encoded_intent, encoded_policy = _json(intent), policy.encoded()
+        safe_intent, warning = _capture(intent, _MAX_BYTES)
+        if safe_intent is _MISSING or warning:
+            raise ValueError("intent must be capturable and must not contain secret-key fields")
+        encoded_intent, encoded_policy = _json(safe_intent), policy.encoded()
         # Do not store a policy that cannot survive redaction/serialization intact.
         restored = ReconciliationPolicy.decode(encoded_policy)
         if restored != policy:
@@ -202,6 +206,18 @@ class OperationLedger:
                           VALUES(?,?,?,?,?,?)""",
                        (operation_id, encoded_policy, encoded_intent, now, now + policy.deadline_s, now))
             self._event(db, operation_id, "intent_registered", {"intent": json.loads(encoded_intent)}, now)
+
+    def record_authorization(self, operation_id: str, *, reference: str, outcome: str):
+        """Record an existing application authorization report; never grant approval."""
+        _label(reference, "authorization reference")
+        if outcome not in {"approved", "denied", "unknown"}:
+            raise ValueError("invalid authorization outcome")
+        with self._tx() as db:
+            if not db.execute("SELECT 1 FROM reconciliation_operations WHERE id=?", (operation_id,)).fetchone():
+                raise KeyError(operation_id)
+            self._event(db, operation_id, "authorization_reported",
+                        {"reference": reference, "outcome": outcome,
+                         "basis": "application_reported"}, time.time())
 
     def record_submission(self, operation_id: str, *, outcome: str, receipt: dict | None = None):
         """Record an application-reported submission outcome, never a provider confirmation."""
@@ -230,6 +246,7 @@ class OperationLedger:
             reason = "deadline_elapsed" if expired else row["reason"]
             return {"operationId": operation_id, "intent": json.loads(row["intent"]),
                     "source": json.loads(row["policy"])["source"], "status": status,
+                    "policy": json.loads(row["policy"]),
                     "reason": reason, "observedAt": row["observed_at"],
                     "attempts": row["attempts"], "automaticChecksStopped": stopped or expired,
                     "nextCheckAt": None if stopped or expired else row["next_check"],
@@ -244,8 +261,8 @@ class OperationLedger:
         with self._tx() as db:
             return [r["id"] for r in db.execute(
                 """SELECT id FROM reconciliation_operations WHERE done=0
-                   AND next_check<=? AND (lease_until IS NULL OR lease_until<=?)
-                   ORDER BY next_check,id LIMIT ?""", (now, now, limit))]
+                   AND (next_check<=? OR deadline<=?) AND (lease_until IS NULL OR lease_until<=?)
+                   ORDER BY next_check,id LIMIT ?""", (now, now, now, limit))]
 
     def reconcile(self, operation_id: str, reader: Callable[[str], Any], *,
                   lease_s: float = 30) -> dict:
@@ -280,7 +297,7 @@ class OperationLedger:
         try:
             raw = reader(operation_id)
             if not isinstance(raw, dict):
-                if hasattr(raw, "close") and type(raw).__name__ == "coroutine":
+                if inspect.iscoroutine(raw):
                     raw.close()
                 raise TypeError("reader must return a dict")
             evidence = json.loads(_json(raw))
@@ -292,6 +309,7 @@ class OperationLedger:
         with self._tx() as db:
             row = db.execute("SELECT * FROM reconciliation_operations WHERE id=?", (operation_id,)).fetchone()
             if row["lease_token"] == token:
+                observed_state, observed_reason = state, reason
                 if finished >= row["lease_until"] or finished >= row["deadline"]:
                     state, reason = "unresolved", "read_expired"
                 # Terminal means provider-defined status at the observation time,
@@ -301,6 +319,7 @@ class OperationLedger:
                     state, reason, done = "unresolved", "deadline_elapsed" if finished >= row["deadline"] else "attempt_limit", True
                 self._event(db, operation_id, "external_observation",
                             {"source": policy.source, "status": state, "reason": reason,
+                             "observedClassification": observed_state, "observedReason": observed_reason,
                              "value": evidence}, finished)
                 db.execute("""UPDATE reconciliation_operations SET status=?,reason=?,observed_at=?,done=?,
                               next_check=?,lease_token=NULL,lease_until=NULL WHERE id=?""",

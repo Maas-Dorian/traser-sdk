@@ -20,6 +20,7 @@ def main():
         ledger = OperationLedger(path)
         ledger.register("pay-42", intent={"amount_minor": 2500, "currency": "USD",
                                          "recipient": "mock-recipient"}, policy=policy)
+        ledger.record_authorization("pay-42", reference="mock-approval-42", outcome="approved")
         # Simulate the existing approved payment path completing, then a crash
         # before any receipt is recorded. Traser never calls this path.
         provider_records["pay-42"] = {"operation_id": "pay-42", "amount_minor": 2500,

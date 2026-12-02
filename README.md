@@ -24,6 +24,7 @@ policy = ReconciliationPolicy(
     expected_fields=(("operation_id", "pay-42"), ("amount_minor", 2500)),
 )
 ledger.register("pay-42", intent={"amount_minor": 2500}, policy=policy)
+# Optional: ledger.record_authorization("pay-42", reference="approval-42", outcome="approved")
 # Existing authorized application submission happens outside the ledger.
 # A timeout may be recorded with ledger.record_submission("pay-42", outcome="timeout").
 def read_provider(operation_id):
@@ -37,7 +38,7 @@ for operation_id in ledger.due():
 Use the same database after a restart. A scheduler you own calls `due()` and
 `reconcile()`; the SDK starts no background jobs. Each read has a bounded
 attempt count, deadline, interval and recoverable lease. The ledger persists
-intent, submission reports, read attempts and observed evidence. Concurrent
+intent, optional application-reported authorization references, submission reports, read attempts and observed evidence. Concurrent
 claims are serialized; late results from an expired/replaced lease are not
 accepted as confirmation. Terminal observations reflect configured provider
 semantics at the observation time, not guaranteed irreversible settlement.
@@ -45,7 +46,7 @@ An unknown/mismatched identity, unknown status, timeout or unavailable source
 cannot establish confirmation. No outcome authorizes resubmission.
 
 **Pilot scope:** SQLite on one trusted host; use a private directory and protect
-the database and backups. Common secret-key fields are redacted, but metadata,
+the database and backups. Intent objects and policy paths with recognized secret keys are rejected. Common secret-key fields in observations are redacted, but metadata,
 free text and provider evidence may still contain sensitive data. Do not supply
 secrets or raw wallet credentials. The application controls authorization,
 provider identity correlation (including amount, asset, recipient and network
