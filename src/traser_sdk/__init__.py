@@ -3,6 +3,8 @@
 
 from .recorder import Operation, RunSession, Traser
 from .polling import PollResult
+from .retry_guard import RetryBlocked, RetryCheck, RetryPolicy, RetryReview
 
-__all__ = ["Traser", "RunSession", "Operation", "PollResult"]
+__all__ = ["Traser", "RunSession", "Operation", "PollResult",
+           "RetryPolicy", "RetryReview", "RetryCheck", "RetryBlocked"]
 __version__ = "0.2.0"
